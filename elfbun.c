@@ -1,7 +1,6 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
-#include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -10,17 +9,17 @@
 #include <strings.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
-#include <sys/wait.h>
 #include <unistd.h>
 
 extern char **environ;
 
-static const unsigned char FOOTER_MAGIC[8] = {'E', 'L', 'F', 'B', 'U', 'N', '0', '3'};
+static const unsigned char FOOTER_MAGIC[8] = {'E', 'L', 'F', 'B', 'U', 'N', '0', '4'};
 static const unsigned char ELF_MAGIC[4] = {0x7f, 'E', 'L', 'F'};
 
-#define FOOTER_SIZE     40
+#define FOOTER_SIZE     32
 #define MAX_META_SIZE   4096
 #define MAX_SCRIPT_NAME 200
+#define MAX_MEMFD_NAME  249
 
 typedef struct
 {
@@ -28,7 +27,6 @@ typedef struct
 	uint64_t script_size;
 	uint64_t bin_size;
 	uint32_t meta_size;
-	uint32_t flags;
 	off_t script_off;
 	off_t bin_off;
 	char meta[MAX_META_SIZE];
@@ -36,50 +34,16 @@ typedef struct
 	const char *interp;
 } bundle_info_t;
 
-static volatile sig_atomic_t g_child_pid = -1;
-static volatile sig_atomic_t g_has_tmp_output = 0;
-static char *volatile g_tmp_output = NULL;
-
-static void cleanup_tmp_output(void)
-{
-	if (g_has_tmp_output && g_tmp_output)
-	{
-		unlink(g_tmp_output);
-		g_has_tmp_output = 0;
-	}
-}
-
 static __attribute__((noreturn)) void die_errno(const char *msg)
 {
 	perror(msg);
-	cleanup_tmp_output();
 	exit(EXIT_FAILURE);
 }
 
 static __attribute__((noreturn)) void die_msg(const char *msg)
 {
 	fprintf(stderr, "elfbun: %s\n", msg);
-	cleanup_tmp_output();
 	exit(EXIT_FAILURE);
-}
-
-static void pack_sig_handler(int sig)
-{
-	/* Registered with SA_RESETHAND; only async-signal-safe calls here */
-	if (g_has_tmp_output && g_tmp_output)
-		unlink(g_tmp_output);
-	raise(sig);
-}
-
-static void forward_signal(int sig, siginfo_t *info, void *ucontext)
-{
-	(void)ucontext;
-	/* Kernel-generated tty signals already reach the foreground process group */
-	if (info && info->si_code == SI_KERNEL)
-		return;
-	pid_t pid = (pid_t)g_child_pid;
-	if (pid > 0)
-		kill(pid, sig);
 }
 
 static uint32_t read_le32(const unsigned char *p)
@@ -115,7 +79,7 @@ static void write_le64(unsigned char *p, uint64_t v)
 	}
 }
 
-static ssize_t pread_all(int fd, void *buf, size_t n, off_t off)
+static bool pread_all(int fd, void *buf, size_t n, off_t off)
 {
 	unsigned char *p = buf;
 	size_t done = 0;
@@ -126,16 +90,19 @@ static ssize_t pread_all(int fd, void *buf, size_t n, off_t off)
 		{
 			if (errno == EINTR)
 				continue;
-			return -1;
+			return false;
 		}
 		if (nr == 0)
-			return -1;
+		{
+			errno = EIO;
+			return false;
+		}
 		done += (size_t)nr;
 	}
-	return (ssize_t)done;
+	return true;
 }
 
-static void write_all(int fd, const void *buf, size_t n)
+static bool write_all(int fd, const void *buf, size_t n)
 {
 	const unsigned char *p = buf;
 	size_t done = 0;
@@ -146,15 +113,19 @@ static void write_all(int fd, const void *buf, size_t n)
 		{
 			if (errno == EINTR)
 				continue;
-			die_errno("write");
+			return false;
 		}
 		if (nw == 0)
-			die_msg("short write: returned 0");
+		{
+			errno = EIO;
+			return false;
+		}
 		done += (size_t)nw;
 	}
+	return true;
 }
 
-static void copy_range(int src_fd, off_t src_off, uint64_t len, int dst_fd)
+static bool copy_range(int src_fd, off_t src_off, uint64_t len, int dst_fd)
 {
 	static unsigned char buf[64 * 1024];
 	off_t cur = src_off;
@@ -162,12 +133,12 @@ static void copy_range(int src_fd, off_t src_off, uint64_t len, int dst_fd)
 	while (left > 0)
 	{
 		size_t chunk = left < sizeof(buf) ? (size_t)left : sizeof(buf);
-		if (pread_all(src_fd, buf, chunk, cur) == -1)
-			die_errno("pread payload");
-		write_all(dst_fd, buf, chunk);
+		if (!pread_all(src_fd, buf, chunk, cur) || !write_all(dst_fd, buf, chunk))
+			return false;
 		cur += (off_t)chunk;
 		left -= chunk;
 	}
+	return true;
 }
 
 static const char *path_basename(const char *path)
@@ -238,17 +209,17 @@ static bool infer_interp(const char *name, char *out, size_t out_sz)
 
 /*
  * Returns:
- *   1 = valid ELFBUN03 bundle parsed into *info
+ *   1 = valid ELFBUN04 bundle parsed into *info
  *   0 = no bundle footer found (bare elfbun binary)
  *  -1 = I/O error or corrupt bundle with intact magic (*err_out set)
  */
 static int try_read_footer(int fd, off_t file_size, bundle_info_t *info, const char **err_out)
 {
-	if (file_size < FOOTER_SIZE)
+	if ((uint64_t)file_size < FOOTER_SIZE)
 		return 0;
 
 	unsigned char footer[FOOTER_SIZE];
-	if (pread_all(fd, footer, FOOTER_SIZE, file_size - FOOTER_SIZE) == -1)
+	if (!pread_all(fd, footer, FOOTER_SIZE, file_size - FOOTER_SIZE))
 	{
 		*err_out = "failed to read bundle footer";
 		return -1;
@@ -259,11 +230,11 @@ static int try_read_footer(int fd, off_t file_size, bundle_info_t *info, const c
 	uint64_t script_size = read_le64(footer + 8);
 	uint64_t bin_size = read_le64(footer + 16);
 	uint32_t meta_size = read_le32(footer + 24);
-	uint32_t flags = read_le32(footer + 28);
+	uint32_t reserved = read_le32(footer + 28);
 
-	if (flags != 0)
+	if (reserved != 0)
 	{
-		*err_out = "unsupported bundle flags";
+		*err_out = "unsupported footer format";
 		return -1;
 	}
 	if (script_size == 0)
@@ -290,8 +261,7 @@ static int try_read_footer(int fd, off_t file_size, bundle_info_t *info, const c
 		return -1;
 	}
 
-	off_t meta_off = (off_t)payload_end;
-	if (pread_all(fd, info->meta, meta_size, meta_off) == -1)
+	if (!pread_all(fd, info->meta, meta_size, (off_t)payload_end))
 	{
 		*err_out = "failed to read meta block";
 		return -1;
@@ -330,7 +300,6 @@ static int try_read_footer(int fd, off_t file_size, bundle_info_t *info, const c
 	info->script_size = script_size;
 	info->bin_size = bin_size;
 	info->meta_size = meta_size;
-	info->flags = flags;
 	info->bin_off = (off_t)(payload_end - bin_size);
 	info->script_off = (off_t)(payload_end - bin_size - script_size);
 	info->stub_size = payload_end - bin_size - script_size;
@@ -345,7 +314,8 @@ static int create_sealed_memfd_ro(
 	off_t src_off,
 	uint64_t len)
 {
-	unsigned int flags = MFD_CLOEXEC;
+	/* Intentionally omit MFD_CLOEXEC so /dev/fd/<n> stays valid across exec */
+	unsigned int flags = 0;
 #ifdef MFD_ALLOW_SEALING
 	flags |= MFD_ALLOW_SEALING;
 #endif
@@ -353,19 +323,32 @@ static int create_sealed_memfd_ro(
 	flags |= MFD_EXEC;
 #endif
 
-	int rw_fd = memfd_create(name, flags);
+	char memfd_name[MAX_MEMFD_NAME + 1];
+	size_t name_len = name ? strnlen(name, MAX_MEMFD_NAME) : 0;
+	if (name_len == 0)
+	{
+		memcpy(memfd_name, "elfbun", sizeof("elfbun"));
+	}
+	else
+	{
+		memcpy(memfd_name, name, name_len);
+		memfd_name[name_len] = '\0';
+	}
+
+	int rw_fd = memfd_create(memfd_name, flags);
 #ifdef MFD_EXEC
-	/* Fall back on pre-6.3 kernels that do not know MFD_EXEC */
+	/* Fall back on pre-6.3 kernels without MFD_EXEC */
 	if (rw_fd == -1 && errno == EINVAL)
 	{
 		flags &= ~MFD_EXEC;
-		rw_fd = memfd_create(name, flags);
+		rw_fd = memfd_create(memfd_name, flags);
 	}
 #endif
 	if (rw_fd == -1)
 		die_errno("memfd_create");
 
-	copy_range(src_fd, src_off, len, rw_fd);
+	if (!copy_range(src_fd, src_off, len, rw_fd))
+		die_errno("copy payload to memfd");
 
 	if (fchmod(rw_fd, 0500) == -1)
 		die_errno("fchmod memfd");
@@ -376,13 +359,10 @@ static int create_sealed_memfd_ro(
 		die_errno("fcntl F_ADD_SEALS");
 #endif
 
-	/*
-	 * Re-open read-only and close the original O_RDWR fd so execve on
-	 * /proc/<stub_pid>/fd/<n> never fails with ETXTBSY.
-	 */
+	/* Re-open O_RDONLY without O_CLOEXEC and close rw_fd to prevent ETXTBSY on exec */
 	char self_fd_path[64];
 	snprintf(self_fd_path, sizeof(self_fd_path), "/proc/self/fd/%d", rw_fd);
-	int ro_fd = open(self_fd_path, O_RDONLY | O_CLOEXEC);
+	int ro_fd = open(self_fd_path, O_RDONLY);
 	if (ro_fd == -1)
 		die_errno("reopen memfd O_RDONLY");
 	if (close(rw_fd) == -1)
@@ -391,37 +371,182 @@ static int create_sealed_memfd_ro(
 	return ro_fd;
 }
 
+static bool is_python_venv(const char *interp_cmd)
+{
+	const char *base = path_basename(interp_cmd);
+	if (strncmp(base, "python", 6) != 0)
+		return false;
+
+	const char *slash = strrchr(interp_cmd, '/');
+	if (!slash)
+		return getenv("VIRTUAL_ENV") != NULL;
+
+	size_t dir_len = (size_t)(slash - interp_cmd);
+	if (dir_len == 0)
+		return false;
+
+	static const char suffix[] = "/../pyvenv.cfg";
+	char cfg[4096];
+	if (dir_len >= sizeof(cfg) - sizeof(suffix))
+		return false;
+	memcpy(cfg, interp_cmd, dir_len);
+	memcpy(cfg + dir_len, suffix, sizeof(suffix));
+	return access(cfg, F_OK) == 0;
+}
+
+static bool can_override_argv0(const char *interp_cmd, const char *orig_argv0)
+{
+	if (!orig_argv0 || !orig_argv0[0])
+		return false;
+
+	const char *orig_base = path_basename(orig_argv0);
+	/* Leading '-' turns shells into login shells; multi-call/shell names alter mode */
+	if (!orig_base[0] || orig_base[0] == '-' ||
+		strcmp(orig_base, "sh") == 0 ||
+		strcmp(orig_base, "rbash") == 0 ||
+		strcmp(orig_base, "ash") == 0 ||
+		strcmp(orig_base, "dash") == 0 ||
+		strcmp(orig_base, "ksh") == 0 ||
+		strcmp(orig_base, "csh") == 0 ||
+		strcmp(orig_base, "busybox") == 0 ||
+		strcmp(orig_base, "bunx") == 0)
+		return false;
+
+	const char *interp_base = path_basename(interp_cmd);
+	if (strcmp(interp_base, "sh") == 0 ||
+		strcmp(interp_base, "ash") == 0 ||
+		strcmp(interp_base, "dash") == 0 ||
+		strcmp(interp_base, "busybox") == 0)
+		return false;
+
+	return !is_python_venv(interp_cmd);
+}
+
+static bool parse_shebang(
+	const char *raw,
+	size_t raw_len,
+	bool *has_shebang,
+	char *buf,
+	size_t buf_sz,
+	const char **cmd_out,
+	const char **arg_out)
+{
+	*has_shebang = (raw_len >= 2 && raw[0] == '#' && raw[1] == '!');
+	if (!*has_shebang)
+		return false;
+
+	const char *nl = memchr(raw, '\n', raw_len);
+	if (!nl)
+		return false;
+
+	size_t line_len = (size_t)(nl - raw) - 2;
+	if (line_len >= buf_sz)
+		return false;
+	memcpy(buf, raw + 2, line_len);
+	buf[line_len] = '\0';
+
+	while (line_len > 0 &&
+		(buf[line_len - 1] == ' ' || buf[line_len - 1] == '\t' || buf[line_len - 1] == '\r'))
+		buf[--line_len] = '\0';
+
+	char *p = buf;
+	while (*p == ' ' || *p == '\t')
+		p++;
+	if (*p == '\0')
+		return false;
+
+	char *cmd = p;
+	while (*p != '\0' && *p != ' ' && *p != '\t')
+		p++;
+
+	char *arg = NULL;
+	if (*p != '\0')
+	{
+		*p++ = '\0';
+		while (*p == ' ' || *p == '\t')
+			p++;
+		if (*p != '\0')
+			arg = p;
+	}
+
+	/* Unwrap plain `/usr/bin/env <cmd>` so env does not overwrite argv[0] */
+	if (strcmp(cmd, "/usr/bin/env") == 0 || strcmp(cmd, "/bin/env") == 0)
+	{
+		if (arg && arg[0] != '-' &&
+			!strchr(arg, ' ') && !strchr(arg, '\t') && !strchr(arg, '='))
+		{
+			cmd = arg;
+			arg = NULL;
+		}
+		else
+		{
+			return false;
+		}
+	}
+
+	*cmd_out = cmd;
+	*arg_out = arg;
+	return true;
+}
+
+static __attribute__((noreturn)) void exec_with_argv(
+	const char *exec_path,
+	const char *interp_arg,
+	char *script_path,
+	int orig_argc,
+	char *orig_argv[])
+{
+	char **new_argv = calloc((size_t)orig_argc + 3, sizeof(char *));
+	if (!new_argv)
+	{
+		perror("calloc");
+		exit(127);
+	}
+
+	size_t idx = 0;
+	new_argv[idx++] = can_override_argv0(exec_path, orig_argv[0])
+		? orig_argv[0]
+		: (char *)exec_path;
+	if (interp_arg)
+		new_argv[idx++] = (char *)interp_arg;
+	new_argv[idx++] = script_path;
+	for (int i = 1; i < orig_argc; i++)
+		new_argv[idx++] = orig_argv[i];
+	new_argv[idx] = NULL;
+
+	execvp(exec_path, new_argv);
+	perror("execvp interpreter");
+	exit(127);
+}
+
 static __attribute__((noreturn)) void exec_script(
 	char *script_path,
 	const char *script_name,
 	const char *interp,
-	bool has_shebang,
+	const char *shebang_raw,
+	size_t shebang_len,
 	int orig_argc,
 	char *orig_argv[])
 {
-	char **new_argv = calloc((size_t)orig_argc + 2, sizeof(char *));
-	if (!new_argv)
-	{
-		perror("calloc");
-		fflush(stderr);
-		_exit(127);
-	}
-
 	if (interp[0] != '\0')
-	{
-		new_argv[0] = (char *)interp;
-		new_argv[1] = script_path;
-		for (int i = 1; i < orig_argc; i++)
-			new_argv[1 + i] = orig_argv[i];
-		new_argv[1 + orig_argc] = NULL;
-		execvp(interp, new_argv);
-		perror("execvp interpreter");
-		fflush(stderr);
-		_exit(127);
-	}
+		exec_with_argv(interp, NULL, script_path, orig_argc, orig_argv);
+
+	bool has_shebang = false;
+	char shebang_buf[256];
+	const char *sh_cmd = NULL;
+	const char *sh_arg = NULL;
+	if (parse_shebang(shebang_raw, shebang_len, &has_shebang,
+		shebang_buf, sizeof(shebang_buf), &sh_cmd, &sh_arg))
+		exec_with_argv(sh_cmd, sh_arg, script_path, orig_argc, orig_argv);
 
 	if (has_shebang)
 	{
+		char **new_argv = calloc((size_t)orig_argc + 1, sizeof(char *));
+		if (!new_argv)
+		{
+			perror("calloc");
+			exit(127);
+		}
 		new_argv[0] = script_path;
 		for (int i = 1; i < orig_argc; i++)
 			new_argv[i] = orig_argv[i];
@@ -430,127 +555,70 @@ static __attribute__((noreturn)) void exec_script(
 		if (errno != ENOEXEC)
 		{
 			perror("execve script");
-			fflush(stderr);
-			_exit(127);
+			exit(127);
 		}
+		free(new_argv);
 	}
 
 	char fallback[32];
 	if (!infer_interp(script_name, fallback, sizeof(fallback)))
 	{
 		fprintf(stderr, "elfbun: no shebang, interpreter, or known extension for '%s'\n", script_name);
-		fflush(stderr);
-		_exit(127);
+		exit(127);
 	}
-
-	new_argv[0] = fallback;
-	new_argv[1] = script_path;
-	for (int i = 1; i < orig_argc; i++)
-		new_argv[1 + i] = orig_argv[i];
-	new_argv[1 + orig_argc] = NULL;
-	execvp(fallback, new_argv);
-	perror("execvp fallback interpreter");
-	fflush(stderr);
-	_exit(127);
+	exec_with_argv(fallback, NULL, script_path, orig_argc, orig_argv);
 }
 
-static int run_bundle(int self_fd, const bundle_info_t *info, int argc, char *argv[])
+static __attribute__((noreturn)) void run_bundle(
+	int self_fd,
+	const bundle_info_t *info,
+	int argc,
+	char *argv[])
 {
-	unsigned char prefix[2];
-	bool has_shebang = (info->script_size >= 2 &&
-		pread_all(self_fd, prefix, sizeof(prefix), info->script_off) == 2 &&
-		prefix[0] == '#' && prefix[1] == '!');
-
-	/* Capture parent PID before fork() so descendants reference stub's fd table */
-	pid_t parent_pid = getpid();
+	char shebang_raw[256];
+	size_t shebang_len = info->script_size < sizeof(shebang_raw)
+		? (size_t)info->script_size
+		: sizeof(shebang_raw);
+	if (shebang_len > 0 && !pread_all(self_fd, shebang_raw, shebang_len, info->script_off))
+		die_errno("pread shebang");
 
 	int script_ro_fd = create_sealed_memfd_ro(
 		info->script_name, self_fd, info->script_off, info->script_size);
-	char script_proc_path[64];
-	snprintf(script_proc_path, sizeof(script_proc_path), "/proc/%ld/fd/%d", (long)parent_pid, script_ro_fd);
+	char script_path[32];
+	char script_fd_str[16];
+	snprintf(script_path, sizeof(script_path), "/dev/fd/%d", script_ro_fd);
+	snprintf(script_fd_str, sizeof(script_fd_str), "%d", script_ro_fd);
 
-	int bin_ro_fd = -1;
 	if (info->bin_size > 0)
 	{
-		bin_ro_fd = create_sealed_memfd_ro("bundled_app", self_fd, info->bin_off, info->bin_size);
-		char app_proc_path[64];
-		snprintf(app_proc_path, sizeof(app_proc_path), "/proc/%ld/fd/%d", (long)parent_pid, bin_ro_fd);
-		if (setenv("APP_BIN", app_proc_path, 1) == -1)
+		const char *app_name = path_basename(argv[0]);
+		if (!app_name[0])
+			app_name = info->script_name;
+		int bin_ro_fd = create_sealed_memfd_ro(app_name, self_fd, info->bin_off, info->bin_size);
+		char app_path[32];
+		char app_fd_str[16];
+		snprintf(app_path, sizeof(app_path), "/dev/fd/%d", bin_ro_fd);
+		snprintf(app_fd_str, sizeof(app_fd_str), "%d", bin_ro_fd);
+		if (setenv("APP_BIN", app_path, 1) == -1 ||
+			setenv("APP_BIN_FD", app_fd_str, 1) == -1)
 			die_errno("setenv APP_BIN");
 	}
 	else
 	{
 		unsetenv("APP_BIN");
+		unsetenv("APP_BIN_FD");
 	}
 
 	close(self_fd);
 
 	if (setenv("SELF_EXE", argv[0], 1) == -1 ||
 		setenv("SELF_NAME", info->script_name, 1) == -1 ||
-		setenv("SELF_SCRIPT", script_proc_path, 1) == -1)
+		setenv("SELF_SCRIPT", script_path, 1) == -1 ||
+		setenv("SELF_SCRIPT_FD", script_fd_str, 1) == -1)
 		die_errno("setenv SELF_*");
 
-	int fwd_sigs[] = {SIGINT, SIGTERM, SIGHUP, SIGQUIT, SIGUSR1, SIGUSR2};
-	sigset_t block_set, old_set;
-	sigemptyset(&block_set);
-	for (size_t i = 0; i < sizeof(fwd_sigs) / sizeof(fwd_sigs[0]); i++)
-		sigaddset(&block_set, fwd_sigs[i]);
-
-	if (sigprocmask(SIG_BLOCK, &block_set, &old_set) == -1)
-		die_errno("sigprocmask");
-
-	struct sigaction sa;
-	memset(&sa, 0, sizeof(sa));
-	sa.sa_sigaction = forward_signal;
-	sa.sa_flags = SA_SIGINFO | SA_RESTART;
-	sigemptyset(&sa.sa_mask);
-	for (size_t i = 0; i < sizeof(fwd_sigs) / sizeof(fwd_sigs[0]); i++)
-		sigaction(fwd_sigs[i], &sa, NULL);
-
-	pid_t pid = fork();
-	if (pid == -1)
-	{
-		sigprocmask(SIG_SETMASK, &old_set, NULL);
-		die_errno("fork");
-	}
-	if (pid == 0)
-	{
-		for (size_t i = 0; i < sizeof(fwd_sigs) / sizeof(fwd_sigs[0]); i++)
-			signal(fwd_sigs[i], SIG_DFL);
-		sigprocmask(SIG_SETMASK, &old_set, NULL);
-		exec_script(script_proc_path, info->script_name, info->interp, has_shebang, argc, argv);
-	}
-
-	g_child_pid = pid;
-	sigprocmask(SIG_SETMASK, &old_set, NULL);
-
-	int status = 0;
-	while (waitpid(pid, &status, 0) == -1)
-	{
-		if (errno != EINTR)
-		{
-			perror("waitpid");
-			close(script_ro_fd);
-			if (bin_ro_fd != -1)
-				close(bin_ro_fd);
-			return EXIT_FAILURE;
-		}
-	}
-
-	close(script_ro_fd);
-	if (bin_ro_fd != -1)
-		close(bin_ro_fd);
-
-	if (WIFEXITED(status))
-		return WEXITSTATUS(status);
-	if (WIFSIGNALED(status))
-	{
-		int sig = WTERMSIG(status);
-		signal(sig, SIG_DFL);
-		raise(sig);
-		return 128 + sig;
-	}
-	return EXIT_FAILURE;
+	exec_script(script_path, info->script_name, info->interp,
+		shebang_raw, shebang_len, argc, argv);
 }
 
 static void print_usage(FILE *out)
@@ -654,9 +722,9 @@ static int cmd_bundle(int self_fd, const struct stat *self_st, int argc, char *a
 
 	size_t name_len = strlen(script_name);
 	size_t interp_len = strlen(interp);
-	size_t meta_size = name_len + 1 + interp_len + 1;
-	if (meta_size > MAX_META_SIZE)
+	if (interp_len > MAX_META_SIZE - name_len - 2)
 		die_msg("meta block exceeds maximum size");
+	size_t meta_size = name_len + 1 + interp_len + 1;
 
 	struct stat script_st;
 	int script_fd = open_regular_input(script_path, "open --script", &script_st);
@@ -668,7 +736,7 @@ static int cmd_bundle(int self_fd, const struct stat *self_st, int argc, char *a
 	{
 		app_fd = open_regular_input(app_path, "open --app", &app_st);
 		unsigned char magic[4];
-		if (pread_all(app_fd, magic, sizeof(magic), 0) != 4 ||
+		if (!pread_all(app_fd, magic, sizeof(magic), 0) ||
 			memcmp(magic, ELF_MAGIC, sizeof(ELF_MAGIC)) != 0)
 			die_msg("--app must be a valid ELF binary");
 	}
@@ -688,58 +756,6 @@ static int cmd_bundle(int self_fd, const struct stat *self_st, int argc, char *a
 		die_errno("stat output");
 	}
 
-	const char *slash = strrchr(out_path, '/');
-	const char *dir = ".";
-	size_t dir_len = 1;
-	if (slash)
-	{
-		if (slash == out_path)
-		{
-			dir = "/";
-			dir_len = 1;
-		}
-		else
-		{
-			dir = out_path;
-			dir_len = (size_t)(slash - out_path);
-		}
-	}
-
-	static const char tmpl[] = ".elfbun-pack.XXXXXX";
-	bool need_sep = (dir[dir_len - 1] != '/');
-	size_t tmp_len = dir_len + (need_sep ? 1 : 0) + sizeof(tmpl);
-	char *tmp_path = malloc(tmp_len);
-	if (!tmp_path)
-		die_errno("malloc");
-	memcpy(tmp_path, dir, dir_len);
-	size_t pos = dir_len;
-	if (need_sep)
-		tmp_path[pos++] = '/';
-	memcpy(tmp_path + pos, tmpl, sizeof(tmpl));
-
-	struct sigaction sa;
-	memset(&sa, 0, sizeof(sa));
-	sa.sa_handler = pack_sig_handler;
-	sa.sa_flags = SA_RESETHAND;
-	sigemptyset(&sa.sa_mask);
-	sigaction(SIGINT, &sa, NULL);
-	sigaction(SIGTERM, &sa, NULL);
-
-	int out_fd = mkstemp(tmp_path);
-	if (out_fd == -1)
-		die_errno("mkstemp");
-	g_tmp_output = tmp_path;
-	g_has_tmp_output = 1;
-
-	/* Clone bare elfbun itself as the leading stub */
-	copy_range(self_fd, 0, (uint64_t)self_st->st_size, out_fd);
-	copy_range(script_fd, 0, (uint64_t)script_st.st_size, out_fd);
-	if (app_fd != -1)
-		copy_range(app_fd, 0, (uint64_t)app_st.st_size, out_fd);
-
-	write_all(out_fd, script_name, name_len + 1);
-	write_all(out_fd, interp, interp_len + 1);
-
 	unsigned char footer[FOOTER_SIZE];
 	memset(footer, 0, sizeof(footer));
 	memcpy(footer, FOOTER_MAGIC, sizeof(FOOTER_MAGIC));
@@ -747,25 +763,40 @@ static int cmd_bundle(int self_fd, const struct stat *self_st, int argc, char *a
 	write_le64(footer + 16, app_fd != -1 ? (uint64_t)app_st.st_size : 0);
 	write_le32(footer + 24, (uint32_t)meta_size);
 	write_le32(footer + 28, 0);
-	write_le64(footer + 32, 0);
-	write_all(out_fd, footer, sizeof(footer));
 
-	if (fchmod(out_fd, 0755) == -1)
-		die_errno("fchmod output");
-	if (close(out_fd) == -1)
-		die_errno("close output");
+	int out_fd = open(out_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0755);
+	if (out_fd == -1)
+		die_errno("open --output");
 
-	if (rename(tmp_path, out_path) == -1)
-		die_errno("rename output");
-	g_has_tmp_output = 0;
+	/* Clone bare elfbun as the leading stub, then append payloads and footer */
+	bool ok =
+		copy_range(self_fd, 0, (uint64_t)self_st->st_size, out_fd) &&
+		copy_range(script_fd, 0, (uint64_t)script_st.st_size, out_fd) &&
+		(app_fd == -1 || copy_range(app_fd, 0, (uint64_t)app_st.st_size, out_fd)) &&
+		write_all(out_fd, script_name, name_len + 1) &&
+		write_all(out_fd, interp, interp_len + 1) &&
+		write_all(out_fd, footer, sizeof(footer)) &&
+		fchmod(out_fd, 0755) == 0;
+
+	int saved_errno = errno;
+	if (close(out_fd) == -1 && ok)
+	{
+		saved_errno = errno;
+		ok = false;
+	}
+	if (!ok)
+	{
+		unlink(out_path);
+		errno = saved_errno;
+		die_errno("write bundle");
+	}
 
 	close(script_fd);
 	if (app_fd != -1)
 		close(app_fd);
 	close(self_fd);
-	free(tmp_path);
 
-	printf("Packed %s (stub=%lldB, script=%s %lldB, app=%lldB)\n",
+	printf("Bundled %s (stub=%lldB, script=%s %lldB, app=%lldB)\n",
 		out_path,
 		(long long)self_st->st_size,
 		script_name,
@@ -794,7 +825,7 @@ static int cmd_info(int argc, char *argv[])
 		die_msg(err);
 	if (rc == 0)
 	{
-		fprintf(stderr, "elfbun: '%s' is not an ELFBUN03 bundle\n", argv[0]);
+		fprintf(stderr, "elfbun: '%s' is not an ELFBUN04 bundle\n", argv[0]);
 		return EXIT_FAILURE;
 	}
 
@@ -803,7 +834,6 @@ static int cmd_info(int argc, char *argv[])
 	printf("Script:  %s (%llu bytes)\n", info.script_name, (unsigned long long)info.script_size);
 	printf("App:     %llu bytes\n", (unsigned long long)info.bin_size);
 	printf("Interp:  %s\n", info.interp[0] ? info.interp : "(auto: shebang/extension)");
-	printf("Flags:   0x%x\n", info.flags);
 	return EXIT_SUCCESS;
 }
 
@@ -828,9 +858,8 @@ int main(int argc, char *argv[])
 	if (rc == -1)
 		die_msg(err);
 	if (rc == 1)
-		return run_bundle(self_fd, &info, argc, argv);
+		run_bundle(self_fd, &info, argc, argv);
 
-	/* No bundle footer present: bundle directly or inspect with --info */
 	if (argc < 2)
 	{
 		print_usage(stderr);
@@ -848,7 +877,3 @@ int main(int argc, char *argv[])
 	}
 	return cmd_bundle(self_fd, &self_st, argc - 1, argv + 1);
 }
-
-
-
-
